@@ -4,11 +4,15 @@ Auto-register for the ManaBar Pub Quiz.
 
 Reads the event's registration form from Directus (the CMS behind manabar.ch)
 and submits your details from config.json, the same way the website does.
+
+Start it a bit before registration opens (e.g. 11:59). It looks up the form
+shortly before SEND_TIME, then sends the registration exactly at SEND_TIME.
 """
 
 import sys
 import json
 import time
+import argparse
 import datetime as dt
 from pathlib import Path
 
@@ -22,9 +26,10 @@ QUIZ_WEEKDAY = 2  # Monday=0 ... Wednesday=2
 LANGUAGE = "en"
 CONFIG_FILE = Path(__file__).with_name("config.json")
 
-# How long to keep waiting for the form to go live (registration opens ~noon).
-RETRY_INTERVAL = 1     # seconds between checks
-RETRY_MAX_WAIT = 120   # give up after 2 minutes
+SEND_TIME = dt.time(12, 0, 0)  # when registration opens
+PREPARE_AHEAD = 10             # look up the form this many seconds before SEND_TIME
+RETRY_INTERVAL = 1             # seconds between attempts
+RETRY_MAX_WAIT = 120           # keep trying for 2 minutes after SEND_TIME
 
 # Directus field name -> key in config.json
 FIELD_TO_CONFIG = {
@@ -35,6 +40,21 @@ FIELD_TO_CONFIG = {
     "message": "message",
 }
 REQUIRED_KEYS = ["name", "email", "team", "group_size"]
+
+
+def now_str() -> str:
+    return dt.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Register for the ManaBar pub quiz.")
+    parser.add_argument("date", nargs="?", type=dt.date.fromisoformat,
+                        help="quiz date (YYYY-MM-DD), default: next Wednesday")
+    parser.add_argument("--send-at", type=dt.time.fromisoformat, default=SEND_TIME,
+                        help="time to send the registration (HH:MM:SS), default: 12:00:00")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="build the registration but don't send it")
+    return parser.parse_args()
 
 
 def load_config() -> dict:
@@ -58,6 +78,12 @@ def next_quiz_date(weekday: int = QUIZ_WEEKDAY) -> dt.date:
     return today + dt.timedelta(days=days_ahead)
 
 
+def sleep_until(moment: dt.datetime):
+    seconds = (moment - dt.datetime.now()).total_seconds()
+    if seconds > 0:
+        time.sleep(seconds)
+
+
 def fetch_form(session: requests.Session, slug: str):
     """Return (form_id, fields) for the event, or None if there's no form yet.
 
@@ -72,7 +98,7 @@ def fetch_form(session: requests.Session, slug: str):
                       "content.item.translations.languages_code,"
                       "content.item.translations.fields.*",
         },
-        timeout=30,
+        timeout=10,
     )
     resp.raise_for_status()
     events = resp.json().get("data") or []
@@ -90,29 +116,23 @@ def fetch_form(session: requests.Session, slug: str):
     return None
 
 
-def wait_for_form(session: requests.Session, slug: str):
-    """Poll Directus until the registration form exists, then return it.
-
-    Checks every RETRY_INTERVAL seconds for up to RETRY_MAX_WAIT seconds.
-    """
-    deadline = time.monotonic() + RETRY_MAX_WAIT
+def wait_for_form(session: requests.Session, slug: str, deadline: dt.datetime):
+    """Check Directus every RETRY_INTERVAL seconds until the form exists."""
     attempt = 0
     while True:
         attempt += 1
-        stamp = dt.datetime.now().strftime("%H:%M:%S")
         try:
             form = fetch_form(session, slug)
             if form is not None:
-                print(f"[{stamp}] attempt {attempt}: form is live", flush=True)
+                print(f"[{now_str()}] lookup {attempt}: form is live", flush=True)
                 return form
             reason = "no form for this event yet"
         except requests.RequestException as exc:
             reason = f"request failed ({exc.__class__.__name__})"
 
-        if time.monotonic() >= deadline:
-            sys.exit(f"[{stamp}] ! Gave up after {attempt} attempts: {reason}.")
-        print(f"[{stamp}] attempt {attempt}: {reason}, retrying in "
-              f"{RETRY_INTERVAL}s", flush=True)
+        if dt.datetime.now() >= deadline:
+            sys.exit(f"[{now_str()}] ! Gave up after {attempt} lookups: {reason}.")
+        print(f"[{now_str()}] lookup {attempt}: {reason}, retrying", flush=True)
         time.sleep(RETRY_INTERVAL)
 
 
@@ -132,13 +152,48 @@ def build_answers(fields: list, cfg: dict, date: dt.date) -> list:
     return answers
 
 
+def submit(session: requests.Session, payload: dict, deadline: dt.datetime) -> bool:
+    """Send the registration, retrying every RETRY_INTERVAL seconds until accepted.
+
+    Only retries when the server clearly rejected the request or it never
+    reached the server. If the server got it but didn't answer in time, we stop
+    instead, because retrying could register you twice.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        print(f"[{now_str()}] submit {attempt}: sending", flush=True)
+        try:
+            result = session.post(SUBMIT_URL, json=payload, timeout=10)
+            if result.status_code == 204:
+                print(f"[{now_str()}] submit {attempt}: HTTP 204, registered", flush=True)
+                return True
+            reason = f"HTTP {result.status_code}: {result.text[:200]}"
+        except requests.ReadTimeout:
+            print(f"[{now_str()}] ! Server didn't answer in time. Not retrying, "
+                  f"it may have gone through — check your email.", flush=True)
+            return False
+        except requests.RequestException as exc:
+            reason = f"request failed ({exc.__class__.__name__})"
+
+        if dt.datetime.now() >= deadline:
+            print(f"[{now_str()}] ! Gave up after {attempt} submits: {reason}", flush=True)
+            return False
+        print(f"[{now_str()}] submit {attempt}: {reason}, retrying", flush=True)
+        time.sleep(RETRY_INTERVAL)
+
+
 def main():
+    args = parse_args()
     cfg = load_config()
 
-    date = dt.date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else next_quiz_date()
+    date = args.date or next_quiz_date()
     slug = f"weekly-pub-quiz-{date.isoformat()}"
-    print(f"Quiz date : {date:%A %d %B %Y}")
-    print(f"Event URL : {BASE_URL}/{LANGUAGE}/event/{slug}")
+    send_at = dt.datetime.combine(dt.date.today(), args.send_at)
+    deadline = send_at + dt.timedelta(seconds=RETRY_MAX_WAIT)
+    print(f"[{now_str()}] Quiz date : {date:%A %d %B %Y}")
+    print(f"[{now_str()}] Event URL : {BASE_URL}/{LANGUAGE}/event/{slug}")
+    print(f"[{now_str()}] Sending at: {send_at:%H:%M:%S}", flush=True)
 
     session = requests.Session()
     session.headers.update(
@@ -149,26 +204,24 @@ def main():
         }
     )
 
-    form_id, fields = wait_for_form(session, slug)
-    print(f"Form id   : {form_id}")
-
+    # Look up the form shortly before sending, so the connection is still open.
+    sleep_until(send_at - dt.timedelta(seconds=PREPARE_AHEAD))
+    form_id, fields = wait_for_form(session, slug, deadline)
     payload = {
         "form": form_id,
         "answers": build_answers(fields, cfg, date),
         "data_policy": True,
     }
-
-    print("\nSubmitting to Directus:")
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
-    result = session.post(SUBMIT_URL, json=payload, timeout=30)
+    if args.dry_run:
+        sleep_until(send_at)
+        print(f"[{now_str()}] Dry run: would send now, not submitting.")
+        return
 
-    print(f"\nHTTP {result.status_code}")
-    if result.status_code == 204:
-        print("--> Success. You're registered.")
-    else:
-        print("!! Unexpected response — registration may NOT have gone through.")
-        print(result.text[:500])
+    sleep_until(send_at)
+    if not submit(session, payload, deadline):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
