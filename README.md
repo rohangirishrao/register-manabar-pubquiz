@@ -20,8 +20,8 @@ Install [pixi](https://pixi.prefix.dev/latest/).
 Change directory to the repo.
 
 ```bash
-pixi run python register_manabar_pubquiz.py # next Wednesday
-pixi run python register_manabar_pubquiz.py 2026-09-30 # specific date
+pixi run python register_pubquiz.py # next Wednesday
+pixi run python register_pubquiz.py 2026-09-30 # specific date
 ```
 
 A successful submission returns HTTP 204. Failures are shown in the console.
